@@ -1,10 +1,18 @@
-import { ArrowDown, ArrowUp, ArrowUpRight, BookOpen, Edit3, Plus, Trash2, UserCheck } from 'lucide-react';
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { ArrowDown, ArrowUp, ArrowUpRight, BookOpen, Edit3, GripVertical, Plus, Trash2, UserCheck } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { AdminModal } from '../components/AdminModal';
 import { PageHeader, StatusPill, useAdminTheme } from '../components/AdminPrimitives';
+import { DraftStatusBar } from '../components/DraftBanner';
 import { useAdmin } from '../lib/admin-context';
 import { API_BASE, apiFetch, parseLocaleDecimal } from '../lib/api';
+import { clearDraft, loadDraft, useAutoSaveDraft } from '../lib/use-draft';
 import type { MarketingContact, SiteSettings } from '../lib/types';
+
+interface SiteSettingsDraft {
+  name: string; tagline: string; phone: string; phoneHref: string; email: string;
+  address: string; hoursText: string; instagram: string; maps: string;
+  officeLat: string; officeLng: string; officeMapsUrl: string;
+}
 
 export function SettingsPage() {
   const { user, showToast, confirmAction, hasPermission } = useAdmin();
@@ -31,6 +39,25 @@ export function SettingsPage() {
   const [editContactPhone, setEditContactPhone] = useState('');
   const [editContactActive, setEditContactActive] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [reordering, setReordering] = useState(false);
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [siteLoaded, setSiteLoaded] = useState(false);
+  const [siteDraftAt, setSiteDraftAt] = useState<string | null>(null);
+  const [sitePending, setSitePending] = useState<{ savedAt: string; data: SiteSettingsDraft } | null>(() =>
+    loadDraft<SiteSettingsDraft>('site_settings'),
+  );
+
+  const siteDraftData = useMemo<SiteSettingsDraft>(
+    () => ({ name, tagline, phone, phoneHref, email, address, hoursText, instagram, maps, officeLat, officeLng, officeMapsUrl }),
+    [name, tagline, phone, phoneHref, email, address, hoursText, instagram, maps, officeLat, officeLng, officeMapsUrl],
+  );
+  useAutoSaveDraft({
+    enabled: canWrite && siteLoaded && sitePending === null,
+    scope: 'site_settings',
+    data: siteDraftData,
+    hasContent: Boolean(name.trim() || phone.trim() || email.trim() || address.trim()),
+    onSaved: setSiteDraftAt,
+  });
 
   const load = useCallback(async () => {
     try {
@@ -48,6 +75,7 @@ export function SettingsPage() {
       setOfficeLng(site.office_lng !== null && site.office_lng !== undefined ? String(site.office_lng) : '');
       setOfficeMapsUrl(site.office_maps_url ?? '');
       setContacts(site.marketing ?? []);
+      setSiteLoaded(true);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal memuat pengaturan situs.', 'error');
     }
@@ -91,6 +119,9 @@ export function SettingsPage() {
           office_maps_url: officeMapsUrl.trim() || null,
         }),
       });
+      clearDraft('site_settings');
+      setSitePending(null);
+      setSiteDraftAt(null);
       showToast('Pengaturan situs diperbarui.');
       await load();
     } catch (err) {
@@ -144,26 +175,42 @@ export function SettingsPage() {
     }
   };
 
-  const moveContact = async (index: number, dir: -1 | 1) => {
-    const next = index + dir;
-    if (next < 0 || next >= contacts.length) return;
-    const a = contacts[index];
-    const b = contacts[next];
+  const reorderContacts = async (nextList: MarketingContact[]) => {
+    if (reordering) return;
+    const prevList = contacts;
+    const normalized = nextList.map((item, idx) => ({ ...item, sort_order: idx }));
+    setContacts(normalized);
+    setReordering(true);
     try {
-      await Promise.all([
-        apiFetch('/api/v1/admin/marketing-contacts', {
+      for (const item of normalized) {
+        await apiFetch('/api/v1/admin/marketing-contacts', {
           method: 'POST',
-          body: JSON.stringify({ id: a.id, name: a.name, phone: a.phone, sort_order: next, is_active: a.is_active }),
-        }),
-        apiFetch('/api/v1/admin/marketing-contacts', {
-          method: 'POST',
-          body: JSON.stringify({ id: b.id, name: b.name, phone: b.phone, sort_order: index, is_active: b.is_active }),
-        }),
-      ]);
+          body: JSON.stringify({
+            id: item.id,
+            name: item.name,
+            phone: item.phone,
+            sort_order: item.sort_order,
+            is_active: item.is_active,
+          }),
+        });
+      }
+      showToast('Urutan kontak marketing diperbarui.');
       await load();
     } catch (err) {
+      setContacts(prevList);
       showToast(err instanceof Error ? err.message : 'Gagal memindahkan urutan.', 'error');
+    } finally {
+      setReordering(false);
     }
+  };
+
+  const moveContact = async (index: number, dir: -1 | 1) => {
+    const next = index + dir;
+    if (next < 0 || next >= contacts.length || reordering) return;
+    const copy = [...contacts];
+    const [moved] = copy.splice(index, 1);
+    copy.splice(next, 0, moved);
+    await reorderContacts(copy);
   };
 
   const deleteContact = async (c: MarketingContact) => {
@@ -194,6 +241,21 @@ export function SettingsPage() {
       <div className="grid gap-5 xl:grid-cols-3">
         <form onSubmit={(e) => void saveSite(e)} className={`space-y-4 rounded-[28px] p-6 xl:col-span-2 ${card}`}>
           <h2 className="font-[family-name:var(--font-display)] text-lg font-bold">Profil Situs Publik</h2>
+          {canWrite && (
+            <DraftStatusBar
+              savedAt={siteDraftAt}
+              pendingRestoreAt={sitePending?.savedAt ?? null}
+              onRestore={() => {
+                if (!sitePending) return;
+                const d = sitePending.data;
+                setName(d.name); setTagline(d.tagline); setPhone(d.phone); setPhoneHref(d.phoneHref);
+                setEmail(d.email); setAddress(d.address); setHoursText(d.hoursText); setInstagram(d.instagram);
+                setMaps(d.maps); setOfficeLat(d.officeLat); setOfficeLng(d.officeLng); setOfficeMapsUrl(d.officeMapsUrl);
+                setSiteDraftAt(sitePending.savedAt); setSitePending(null);
+              }}
+              onDiscard={() => { clearDraft('site_settings'); setSitePending(null); setSiteDraftAt(null); }}
+            />
+          )}
           <div className="grid gap-3 sm:grid-cols-2">
             <div><label className={label}>Nama Properti</label><input className={input} disabled={!canWrite} value={name} onChange={(e) => setName(e.target.value)} /></div>
             <div><label className={label}>Tagline</label><input className={input} disabled={!canWrite} value={tagline} onChange={(e) => setTagline(e.target.value)} /></div>
@@ -265,24 +327,65 @@ export function SettingsPage() {
 
       {/* Marketing Contacts */}
       <div className={`rounded-[28px] p-6 ${card}`}>
-        <h2 className="font-[family-name:var(--font-display)] text-lg font-bold">Kontak Marketing</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-[family-name:var(--font-display)] text-lg font-bold">Kontak Marketing</h2>
+            <p className="mt-0.5 text-[11.5px] text-[#5b646f] dark:text-zinc-400">
+              Tarik baris atau klik panah atas/bawah untuk mengatur urutan tampil di website.
+            </p>
+          </div>
+          {reordering && (
+            <span className="text-[11px] font-semibold text-[#1b7f52] dark:text-[#34d399]">Menyimpan urutan...</span>
+          )}
+        </div>
         <div className="mt-4 divide-y divide-[#1d242c]/[0.06] dark:divide-white/[0.06]">
           {contacts.length === 0 ? (
             <p className="py-4 text-xs text-[#5b646f]">Belum ada kontak marketing.</p>
           ) : (
             contacts.map((c, idx) => (
-              <div key={c.id} className="flex flex-wrap items-center justify-between gap-2 py-3 text-xs">
-                <div className="flex items-center gap-2">
+              <div
+                key={c.id}
+                draggable={canWrite && !reordering}
+                onDragStart={() => setDragIdx(idx)}
+                onDragOver={(e) => {
+                  if (dragIdx !== null && dragIdx !== idx) e.preventDefault();
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  if (dragIdx === null || dragIdx === idx) {
+                    setDragIdx(null);
+                    return;
+                  }
+                  const copy = [...contacts];
+                  const [moved] = copy.splice(dragIdx, 1);
+                  copy.splice(idx, 0, moved);
+                  setDragIdx(null);
+                  void reorderContacts(copy);
+                }}
+                onDragEnd={() => setDragIdx(null)}
+                className={`flex flex-wrap items-center justify-between gap-2 rounded-lg px-1 py-3 text-xs transition ${
+                  dragIdx === idx ? 'bg-[#e6f4ed]/70 opacity-60 dark:bg-[#34d399]/10' : ''
+                }`}
+              >
+                <div className="flex items-center gap-2.5">
+                  {canWrite && (
+                    <span className="cursor-grab text-[#8b949e] active:cursor-grabbing" title="Tarik untuk memindahkan">
+                      <GripVertical className="h-4 w-4" />
+                    </span>
+                  )}
+                  <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-[#f1efe9] text-[10px] font-bold tabular-nums text-[#5b646f] dark:bg-white/10 dark:text-zinc-300">
+                    {idx + 1}
+                  </span>
                   <span className="font-bold">{c.name}</span>
                   <span className="text-[#5b646f]">{c.phone}</span>
                   <StatusPill label={c.is_active ? 'Aktif' : 'Nonaktif'} tone={c.is_active ? 'green' : 'neutral'} />
                 </div>
                 {canWrite && (
                   <div className="flex items-center gap-1">
-                    <button type="button" disabled={idx === 0} onClick={() => void moveContact(idx, -1)} className="cursor-pointer rounded-full p-1.5 text-[#5b646f] hover:bg-black/5 disabled:opacity-30 dark:hover:bg-white/10" aria-label="Naikkan urutan">
+                    <button type="button" disabled={idx === 0 || reordering} onClick={() => void moveContact(idx, -1)} className="cursor-pointer rounded-full p-1.5 text-[#5b646f] hover:bg-black/5 disabled:opacity-30 dark:hover:bg-white/10" aria-label="Naikkan urutan" title="Pindah ke atas">
                       <ArrowUp className="h-3.5 w-3.5" />
                     </button>
-                    <button type="button" disabled={idx === contacts.length - 1} onClick={() => void moveContact(idx, 1)} className="cursor-pointer rounded-full p-1.5 text-[#5b646f] hover:bg-black/5 disabled:opacity-30 dark:hover:bg-white/10" aria-label="Turunkan urutan">
+                    <button type="button" disabled={idx === contacts.length - 1 || reordering} onClick={() => void moveContact(idx, 1)} className="cursor-pointer rounded-full p-1.5 text-[#5b646f] hover:bg-black/5 disabled:opacity-30 dark:hover:bg-white/10" aria-label="Turunkan urutan" title="Pindah ke bawah">
                       <ArrowDown className="h-3.5 w-3.5" />
                     </button>
                     <button
